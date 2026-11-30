@@ -34,7 +34,7 @@ else
 fi
 
 # Required files check
-for f in redmine_mcp_interface.py redmine_mcp_server.py requirements.txt redmine-mcp-stateless.service; do
+for f in redmine_mcp_interface.py redmine_mcp_server.py redmine_attachments.py requirements.txt redmine-mcp-stateless.service; do
     [[ -f "${f}" ]] || die "Required file not found: ${f}"
 done
 info "Required files: OK"
@@ -91,7 +91,7 @@ chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}" "${LOG_DIR}"
 
 # ── Copy files ────────────────────────────────────────────────────────────────
 info "Copying files to ${INSTALL_DIR}"
-cp redmine_mcp_interface.py redmine_mcp_server.py requirements.txt "${INSTALL_DIR}/"
+cp redmine_mcp_interface.py redmine_mcp_server.py redmine_attachments.py requirements.txt "${INSTALL_DIR}/"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 chmod 750 "${INSTALL_DIR}/redmine_mcp_interface.py"
 

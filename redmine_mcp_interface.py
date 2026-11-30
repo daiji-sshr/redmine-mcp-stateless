@@ -9,7 +9,8 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from redmine_mcp_server import RedmineClient, RedmineError
+from redmine_attachments import AttachmentStaging
+from redmine_mcp_server import IssueAttachment, RedmineClient, RedmineError
 
 LOG_DIR = "/var/log/redmine-mcp-stateless"
 
@@ -101,6 +102,46 @@ mcp = FastMCP(
         enable_dns_rebinding_protection=False,
     ),
 )
+_attachment_staging = AttachmentStaging()
+
+
+def _resolve_attachments(client: RedmineClient, attachments: Optional[List[IssueAttachment]]) -> List[IssueAttachment]:
+    return [
+        item.model_copy(update={"token": _attachment_staging.resolve_token(client.attachment_owner, item.token, item.filename)})
+        for item in attachments or []
+    ]
+
+
+@mcp.tool()
+def begin_attachment_upload(filename: str, size: int) -> Dict[str, Any]:
+    """Start uploading a client-local file. Pass its basename and exact byte count.
+
+    Returns upload_id and chunk_size (maximum raw bytes per chunk). Keep the same
+    authenticated Redmine connection for all calls. Use the local attachment CLI
+    to send screenshots and video programmatically without pasting base64 into chat.
+    Staging expires after 30 minutes and is cleared when the MCP worker restarts.
+    """
+    return _attachment_staging.begin(_client().attachment_owner, filename, size)
+
+
+@mcp.tool()
+def append_attachment_upload(upload_id: str, offset: int, data_base64: str) -> Dict[str, int]:
+    """Send one base64 file chunk at its raw byte offset, starting at offset 0.
+
+    Returns next_offset. An already received identical chunk can be retried.
+    """
+    return _attachment_staging.append(_client().attachment_owner, upload_id, offset, data_base64)
+
+
+@mcp.tool()
+def finish_attachment_upload(upload_id: str) -> Dict[str, Any]:
+    """Finish a staged file upload and return its scoped token, filename and Redmine ID.
+
+    Attach it by passing its token and filename to create_issue or update_issue.
+    A file is attached only after that tool confirms the ID from Redmine.
+    """
+    client = _client()
+    return _attachment_staging.finish(client.attachment_owner, upload_id, client.upload_attachment)
 
 
 @mcp.tool()
@@ -186,6 +227,7 @@ def create_issue(
     status_id: Optional[int] = None,
     priority_id: Optional[int] = None,
     assigned_to_id: Optional[int] = None,
+    attachments: Optional[List[IssueAttachment]] = None,
 ) -> Dict[str, Any]:
     """Creates a new issue.
 
@@ -197,10 +239,16 @@ def create_issue(
         status_id: Status ID
         priority_id: Priority ID
         assigned_to_id: Assignee ID
+        attachments: Optional files from finish_attachment_upload, one token and filename per file.
+
+    With attachments, inspect attachment_verification. If verified is false, the
+    issue was saved but some attachment IDs could not be confirmed. Read the issue
+    before retrying the write.
     """
     logger.info(f"tool=create_issue project_id={project_id} subject={subject!r}")
     try:
-        return _client().create_issue(
+        client = _client()
+        return client.create_issue(
             project_id=project_id,
             subject=subject,
             description=description,
@@ -208,6 +256,7 @@ def create_issue(
             status_id=status_id,
             priority_id=priority_id,
             assigned_to_id=assigned_to_id,
+            attachments=_resolve_attachments(client, attachments),
         )
     except RedmineError as e:
         logger.error(f"create_issue error: {e}")
@@ -223,6 +272,7 @@ def update_issue(
     priority_id: Optional[int] = None,
     assigned_to_id: Optional[int] = None,
     notes: Optional[str] = None,
+    attachments: Optional[List[IssueAttachment]] = None,
 ) -> Dict[str, Any]:
     """Updates an issue.
 
@@ -234,10 +284,16 @@ def update_issue(
         priority_id: New priority ID
         assigned_to_id: New assignee ID
         notes: Comment
+        attachments: Optional new files from finish_attachment_upload, one token and filename per file.
+
+    With attachments, inspect attachment_verification. If verified is false, the
+    issue was saved but some attachment IDs could not be confirmed. Read the issue
+    before retrying the write.
     """
     logger.info(f"tool=update_issue issue_id={issue_id}")
     try:
-        return _client().update_issue(
+        client = _client()
+        return client.update_issue(
             issue_id=issue_id,
             subject=subject,
             description=description,
@@ -245,6 +301,7 @@ def update_issue(
             priority_id=priority_id,
             assigned_to_id=assigned_to_id,
             notes=notes,
+            attachments=_resolve_attachments(client, attachments),
         )
     except RedmineError as e:
         logger.error(f"update_issue error: {e}")

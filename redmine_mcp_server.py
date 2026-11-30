@@ -1,12 +1,42 @@
-from typing import Any, Dict, List, Optional
+import hashlib
+import re
+from typing import Any, BinaryIO, Dict, List, Optional
 
 import requests
+from pydantic import BaseModel, Field
 from redminelib import Redmine
 from redminelib.exceptions import (
     AuthError,
     ForbiddenError,
     ResourceNotFoundError,
 )
+
+from redmine_attachments import validate_filename
+
+
+class IssueAttachment(BaseModel):
+    token: str = Field(description="Token from finish_attachment_upload", max_length=128)
+    filename: str = Field(description="Attachment filename returned by finish_attachment_upload")
+    description: Optional[str] = Field(default=None, max_length=255)
+
+
+def _attachment_id(token: str) -> int:
+    match = re.fullmatch(r"([1-9][0-9]{0,18})\.[0-9a-fA-F]{1,128}", token)
+    if not match:
+        raise ValueError("Expected a Redmine upload token from finish_attachment_upload.")
+    return int(match[1])
+
+
+def _attachment_arguments(attachments: Optional[List[IssueAttachment]]) -> tuple[list[dict], list[int]]:
+    uploads = []
+    ids = []
+    for attachment in attachments or []:
+        validate_filename(attachment.filename)
+        ids.append(_attachment_id(attachment.token))
+        uploads.append(attachment.model_dump(exclude_none=True))
+    if len(set(ids)) != len(ids):
+        raise ValueError("Each attachment upload token can be used at most once per issue operation.")
+    return uploads, ids
 
 
 class RedmineError(Exception):
@@ -19,6 +49,39 @@ class RedmineClient:
         self._url = url.rstrip("/")
         self._api_key = api_key
         self._redmine = Redmine(self._url, key=api_key)
+
+    @property
+    def attachment_owner(self) -> bytes:
+        return hashlib.sha256(f"{self._url}\0{self._api_key}".encode()).digest()
+
+    def upload_attachment(self, file: BinaryIO, filename: str) -> Dict[str, Any]:
+        try:
+            response = requests.post(
+                f"{self._url}/uploads.json",
+                params={"filename": filename},
+                data=file,
+                headers={"X-Redmine-API-Key": self._api_key, "Content-Type": "application/octet-stream"},
+                timeout=(5, 60),
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise RedmineError("Could not complete the file upload to Redmine.") from exc
+        if response.status_code != 201:
+            try:
+                errors = response.json().get("errors", [])
+            except (ValueError, AttributeError):
+                errors = []
+            detail = ": " + "; ".join(str(error) for error in errors)[:350] if isinstance(errors, list) and errors else ""
+            raise RedmineError(f"Redmine rejected the file upload (HTTP {response.status_code}){detail}")
+        try:
+            upload = response.json()["upload"]
+            token = upload["token"]
+            attachment_id = _attachment_id(token)
+            if "id" in upload and int(upload["id"]) != attachment_id:
+                raise ValueError("Upload ID does not match token.")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RedmineError("Redmine returned an invalid attachment upload response.") from exc
+        return {"id": attachment_id, "token": token, "filename": filename}
 
     def list_projects(self) -> List[Dict[str, Any]]:
         try:
@@ -73,6 +136,23 @@ class RedmineClient:
         except Exception as e:
             raise RedmineError(f"get_issue failed: {e}") from e
 
+    def _verify_attachments(self, issue: Dict[str, Any], expected_ids: list[int]) -> Dict[str, Any]:
+        issue_id = issue["id"]
+        verification: Dict[str, Any] = {"expected_ids": expected_ids}
+        try:
+            issue = self.get_issue(issue_id)
+        except RedmineError:
+            verification["error"] = f"Issue #{issue_id} was saved, but Redmine could not be read back. Read the issue before retrying the write."
+        actual_ids = {attachment["id"] for attachment in issue.get("attachments", [])}
+        missing_ids = [attachment_id for attachment_id in expected_ids if attachment_id not in actual_ids]
+        verification.update(
+            verified=not missing_ids,
+            confirmed_ids=[attachment_id for attachment_id in expected_ids if attachment_id in actual_ids],
+            unconfirmed_ids=missing_ids,
+        )
+        issue["attachment_verification"] = verification
+        return issue
+
     def create_issue(
         self,
         project_id: str,
@@ -82,7 +162,9 @@ class RedmineClient:
         status_id: Optional[int] = None,
         priority_id: Optional[int] = None,
         assigned_to_id: Optional[int] = None,
+        attachments: Optional[List[IssueAttachment]] = None,
     ) -> Dict[str, Any]:
+        uploads, expected_ids = _attachment_arguments(attachments)
         try:
             kwargs: Dict[str, Any] = {
                 "project_id": project_id,
@@ -98,7 +180,11 @@ class RedmineClient:
                 kwargs["priority_id"] = priority_id
             if assigned_to_id is not None:
                 kwargs["assigned_to_id"] = assigned_to_id
+            if uploads:
+                kwargs["uploads"] = uploads
             issue = self._redmine.issue.create(**kwargs)
+            if expected_ids:
+                return self._verify_attachments({"id": issue.id}, expected_ids)
             return _issue_dict(issue)
         except (AuthError, ForbiddenError) as e:
             raise RedmineError(f"Authentication failed: {e}") from e
@@ -114,7 +200,9 @@ class RedmineClient:
         priority_id: Optional[int] = None,
         assigned_to_id: Optional[int] = None,
         notes: Optional[str] = None,
+        attachments: Optional[List[IssueAttachment]] = None,
     ) -> Dict[str, Any]:
+        uploads, expected_ids = _attachment_arguments(attachments)
         try:
             kwargs: Dict[str, Any] = {}
             if subject is not None:
@@ -129,7 +217,11 @@ class RedmineClient:
                 kwargs["assigned_to_id"] = assigned_to_id
             if notes is not None:
                 kwargs["notes"] = notes
+            if uploads:
+                kwargs["uploads"] = uploads
             self._redmine.issue.update(issue_id, **kwargs)
+            if expected_ids:
+                return self._verify_attachments({"id": issue_id}, expected_ids)
             return self.get_issue(issue_id)
         except RedmineError:
             raise

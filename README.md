@@ -63,7 +63,7 @@ Redmine
 **1. Transfer files to the server**
 ```bash
 ssh root@<server> "mkdir -p /tmp/redmine-mcp-stateless"
-scp redmine_mcp_interface.py redmine_mcp_server.py requirements.txt \
+scp redmine_mcp_interface.py redmine_mcp_server.py redmine_attachments.py requirements.txt \
     redmine-mcp-stateless.service install.sh uninstall.sh \
     root@<server>:/tmp/redmine-mcp-stateless/
 ```
@@ -176,11 +176,33 @@ This mode exists mainly for MCP registry inspection (e.g. Glama). Use SSE for sh
 |---|---|
 | `list_issues` | List issues with optional filters (project, status, assignee) |
 | `get_issue` | Issue details including all comments and attachments |
-| `create_issue` | Create a new issue |
-| `update_issue` | Update an issue or add a comment |
+| `create_issue` | Create a new issue, optionally with attachments |
+| `update_issue` | Update an issue, add a comment, or add attachments |
 | `update_journal` | Edit an existing comment (requires Redmine 5.0+) |
 | `list_issues_with_journals` | List issues with all comments — useful for per-assignee progress review |
 | `search_issues_full` | Full-text search across subject, description, and comments |
+
+### Attachments
+
+| Tool | Description |
+|---|---|
+| `begin_attachment_upload` | Start a file upload with its basename and byte count |
+| `append_attachment_upload` | Send one base64 chunk at the raw byte offset returned by the previous call |
+| `finish_attachment_upload` | Upload the staged file to Redmine and return its attachment ID, filename, and scoped token |
+
+To send local screenshots or video, run `redmine_attachment_cli.py` on the machine that has the files. Install `requirements.txt` locally first. Supply the same connection headers you normally use, either as a JSON object in `REDMINE_MCP_HEADERS` or by pointing `--mcp-config` at an existing MCP JSON config that contains the endpoint.
+
+```sh
+export REDMINE_MCP_URL='http://localhost:8000/sse'
+python redmine_attachment_cli.py --mcp-config ~/.config/mcp.json create \
+  --fields-json '{"project_id":"1","subject":"UI verification"}' screenshot.png
+python redmine_attachment_cli.py --mcp-config ~/.config/mcp.json update \
+  --fields-json '{"issue_id":42,"notes":"Recording attached"}' recording.mp4
+```
+
+The `upload` command returns scoped `token` and `filename` pairs for use in the `attachments` argument of `create_issue` or `update_issue`. Keep the same Redmine connection for the entire operation. Uploads use 512 KiB chunks and expire after 30 minutes or when the worker restarts. For a deployment with multiple workers, route the entire upload and issue operation to the same worker. The MCP file limit defaults to 100 MiB and can be lowered with `REDMINE_MCP_MAX_ATTACHMENT_BYTES`. Redmine enforces its own file size and extension settings.
+
+Issue calls with attachments read the issue back and report `attachment_verification.verified` and the confirmed attachment IDs. If verification is false, check the reported issue ID before repeating the write. The CLI exits with status 1 in this case. Existing attachments remain on updated issues.
 
 ### Projects
 | Tool | Description |
@@ -217,6 +239,8 @@ This mode exists mainly for MCP registry inspection (e.g. Glama). Use SSE for sh
 |---|---|
 | `redmine_mcp_interface.py` | MCP server entry point |
 | `redmine_mcp_server.py` | Redmine REST API client |
+| `redmine_attachments.py` | Temporary upload staging |
+| `redmine_attachment_cli.py` | Local client for uploading files and attaching them to issues |
 | `requirements.txt` | Python dependencies |
 | `Dockerfile` | Container image (python:3.12-slim) |
 | `compose.yml` | Docker Compose configuration |
